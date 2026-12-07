@@ -1,0 +1,73 @@
+# Dependabot-rettinger (patch/minor) flettes automatisk (A12 § 9.2, SoA 8.8, AVV-2026-389).
+# Samme regel som intramediary-backoffice/.github/workflows/dependabot-autofix.yml, men uten deploy-jobb.
+# Major i direkte avhengigheter flettes ikke; den blir liggende som PR og QMS-funn (eier Copilot).
+# Kilde: intramediary-backoffice/.github/dependabot-autofix-merge-only.yml — endres der og kopieres hit.
+name: Dependabot autofix
+
+on:
+  pull_request_target:
+    types: [opened, reopened, synchronize]
+  workflow_dispatch:
+    inputs:
+      pr:
+        description: Dependabot-PR-nummer
+        required: true
+
+permissions:
+  contents: write
+  pull-requests: write
+
+concurrency:
+  group: dependabot-autofix
+  cancel-in-progress: false
+
+jobs:
+  merge:
+    if: github.event_name == 'workflow_dispatch' || github.event.pull_request.user.login == 'dependabot[bot]'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Flett patch/minor
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          PR: ${{ github.event.pull_request.number || inputs.pr }}
+        run: |
+          set -euo pipefail
+          author="$(gh pr view "$PR" -R "$REPO" --json author -q .author.login)"
+          state="$(gh pr view "$PR" -R "$REPO" --json state -q .state)"
+          title="$(gh pr view "$PR" -R "$REPO" --json title -q .title)"
+          if [ "$author" != "app/dependabot" ] || [ "$state" != "OPEN" ]; then
+            echo "::notice::PR #$PR er ikke en åpen Dependabot-PR ($author, $state) — hopper over"; exit 0
+          fi
+          files="$(gh pr view "$PR" -R "$REPO" --json files -q '.files[].path')"
+          if echo "$files" | grep -qE '(^|/)package(-lock)?\.json$'; then
+            base="$(gh pr view "$PR" -R "$REPO" --json baseRefOid -q .baseRefOid)"
+            head="$(gh pr view "$PR" -R "$REPO" --json headRefOid -q .headRefOid)"
+            major=""
+            while IFS= read -r f; do
+              case "$f" in package.json|*/package.json) ;; *) continue ;; esac
+              enc="${f// /%20}"
+              old="$(gh api -H 'Accept: application/vnd.github.raw' "repos/$REPO/contents/$enc?ref=$base" 2>/dev/null || echo '{}')"
+              new="$(gh api -H 'Accept: application/vnd.github.raw' "repos/$REPO/contents/$enc?ref=$head" 2>/dev/null || echo '{}')"
+              major+="$(OLD="$old" NEW="$new" node -e '
+                const o = JSON.parse(process.env.OLD), n = JSON.parse(process.env.NEW);
+                const m = v => { const x = String(v || "").match(/(\d+)(?:\.(\d+))?/); return x ? (x[1] === "0" ? "0." + (x[2] || "0") : x[1]) : null; };
+                const out = [];
+                for (const k of ["dependencies", "devDependencies", "optionalDependencies", "peerDependencies"])
+                  for (const d in (n[k] || {})) { const a = (o[k] || {})[d]; if (a && m(a) !== m(n[k][d])) out.push(d + " " + a + " → " + n[k][d]); }
+                if (out.length) process.stdout.write(out.join("; ") + "; ");
+              ')"
+            done <<< "$files"
+            if [ -n "$major" ]; then echo "::notice::«$title» har major (${major}) — flettes ikke automatisk (Copilot tar den)"; exit 0; fi
+          else
+            from="$(echo "$title" | sed -nE 's/.* from v?([0-9]+)\..* to v?[0-9]+\..*/\1/p')"
+            to="$(echo "$title" | sed -nE 's/.* to v?([0-9]+)\..*/\1/p')"
+            if [ -z "$from" ] || [ -z "$to" ] || [ "$from" != "$to" ]; then echo "::notice::«$title» er ikke patch/minor — flettes ikke automatisk"; exit 0; fi
+          fi
+          if ! gh pr merge "$PR" -R "$REPO" --squash --delete-branch; then
+            if [ "$(gh pr view "$PR" -R "$REPO" --json mergeable -q .mergeable)" = "CONFLICTING" ]; then
+              gh pr comment "$PR" -R "$REPO" --body '@dependabot rebase'; echo "::notice::Flettekonflikt — Dependabot bedt om rebase"; exit 0
+            fi
+            exit 1
+          fi
+          echo "Flettet #$PR: $title"
